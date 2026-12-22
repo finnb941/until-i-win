@@ -9,7 +9,7 @@
 <!--
 Für Claude: Alle Einträge liegen in der Datenbank dieses Artefakts, privat pro Person.
 ID holen: db_whoami. Basis: data/users/<id>
-Einstellungen (Dokument): data/users/<id>/settings  {start:"JJJJ-MM-TT" ab wann gezählt wird, schultage:[1..7, 1=Mo], ferien:[{von,bis}], stundenplan:[{tag:1..7, von:"HH:MM", bis:"HH:MM", fach}], faecher:[Text], ton:bool, gesehen:{rückblick-key:true}}
+Einstellungen (Dokument): data/users/<id>/settings  {start:"JJJJ-MM-TT" ab wann gezählt wird, schultage:[1..7, 1=Mo], ferien:[{von,bis}], stundenplan:[{tag:1..7, von:"HH:MM", bis:"HH:MM", fach}], faecher:[Text], ton:bool, gesehen:{rückblick-key:true}, schloss:{id, salz, runden, huelle} Journal-Passwort, nie ändern oder löschen}
 Listen: data/users/<id>/lists/<liste>/<eintrag-id>
   dailys     tägliche Haken {titel, icon, farbe, nr, ziel:Zahl|null, reicht:Zahl|null (ab hier zählt es schon), einheit, schritt, quelle:""|"lernen"|"journal", schritte:[Text], schritteSchule:[Text], klein:Text, phase:""|"abend" (abend = erst ab 17 Uhr zeigen), tage:[1..7] oder [], seit:"JJJJ-MM-TT", bis:null|Datum}
   blocks     Extras ohne Pflicht, nur Dinge, die man genau jetzt machen kann {titel, art, typ:"schule"|"frei"|"beide", nr, dauer:Minuten|null, tage, zeigen:""|"tag" (tag = nur bis 20 Uhr)}   art: schule skill raus gym menschen essen prep zocken reflexion abend routine
@@ -17,7 +17,7 @@ Listen: data/users/<id>/lists/<liste>/<eintrag-id>
   events     {titel, datum, endeDatum|null, start|null, ende|null, ort, wdh:""|"woche"|"2wochen"|"monat"|"jahr", bis|null, notiz}   ohne start = ganztägig
   birthdays  {name, tag, monat, jahr|null, notiz}
   notes      {text, am:ISO-Zeit, sortiert:bool}
-  journal    ID = Datum {stimmung:1..5, konsum:1..3 (1=wenig geschaut), gut, gemacht, morgen, text}
+  journal    ID = Datum {stimmung:1..5, konsum:1..3 (1=wenig geschaut), gut, gemacht, morgen, text} oder mit Passwort {stimmung, konsum, geheim:{iv, ct}}. Verschlüsselte Einträge nie überschreiben.
   goals      {titel, warum, schritt, erreicht:bool}
   skills     {titel, schritt, link}
   ideas      {titel, minuten}   Vorschläge für "Statt scrollen"
@@ -271,13 +271,42 @@ const misch = (l, id, teil) => schreib(l, id, async r => {
 const tagDoc = d => S.days.get(d) || {};
 const kopie = x => JSON.parse(JSON.stringify(x || {}));
 
+// ---------- Journal-Passwort ----------
+// Journaltexte werden mit AES-GCM verschlüsselt. Der zufällige Datenschlüssel liegt nur eingepackt vor, ausgepackt wird er
+// mit einem per PBKDF2 aus dem Passwort abgeleiteten Schlüssel und bleibt dann nur im Arbeitsspeicher.
+const b64 = u => { const a = new Uint8Array(u); let r = ''; for (let i = 0; i < a.length; i += 8192) r += String.fromCharCode(...a.subarray(i, i + 8192)); return btoa(r); }, vonB64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+let offenerSchluessel = null, roh = new Map(), sperrZeit = 0, texteSpur = Promise.resolve(); const klar = new Map();
+const zufall = n => crypto.getRandomValues(new Uint8Array(n));
+const zuCode = async (k, o) => { const iv = zufall(12); return { iv:b64(iv), ct:b64(await crypto.subtle.encrypt({ name:'AES-GCM', iv }, k, new TextEncoder().encode(JSON.stringify(o)))) }; };
+const ausCode = async (k, g) => JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt({ name:'AES-GCM', iv:vonB64(g.iv) }, k, vonB64(g.ct))));
+const ableiten = async (pw, salz, runden) => crypto.subtle.deriveKey({ name:'PBKDF2', salt:vonB64(salz), iterations:runden, hash:'SHA-256' }, await crypto.subtle.importKey('raw', new TextEncoder().encode(pw.normalize('NFKC')), 'PBKDF2', false, ['deriveKey']), { name:'AES-GCM', length:256 }, false, ['encrypt', 'decrypt']);
+const datenSchluessel = async (id, k) => ({ id, k, key:await crypto.subtle.importKey('raw', vonB64(k), 'AES-GCM', false, ['encrypt', 'decrypt']) });
+const einpacken = async (pw, o) => { const salz = b64(zufall(16)), runden = 600000; return { id:o.id, salz, runden, huelle:await zuCode(await ableiten(pw, salz, runden), { k:o.k }) }; };
+const gesperrt = () => !!S.cfg.schloss && !offenerSchluessel;
+function journalAnsicht() { S.journal = new Map([...roh].map(([d, x]) => { const t = klar.get(d); return [d, x.geheim && t?.ct === x.geheim.ct ? { ...x, ...t.t } : x]; })); }
+async function journalBauen() { journalAnsicht(); const o = offenerSchluessel; if (!o) return; let neu = false;
+  for (const [d, x] of roh) if (x.geheim && klar.get(d)?.ct !== x.geheim.ct) try { const t = await ausCode(o.key, x.geheim); if (offenerSchluessel !== o) return; klar.set(d, { ct:x.geheim.ct, t }); neu = true; } catch {}
+  if (neu) { journalAnsicht(); render(); } }
+const schreibTexte = (d, teil) => texteSpur = texteSpur.catch(() => {}).then(async () => {
+  if (!S.cfg.schloss || !TEXTE.some(k => k in teil)) return misch('journal', d, teil);
+  const o = offenerSchluessel, x = roh.get(d); if (!o) { toast('Das Journal ist gesperrt.'); return false; }
+  try { const t = { ...(x?.geheim ? await ausCode(o.key, x.geheim) : {}), ...Object.fromEntries(TEXTE.filter(k => x?.[k]).map(k => [k, x[k]])), ...Object.fromEntries(TEXTE.filter(k => k in teil).map(k => [k, teil[k]])) }, voll = TEXTE.some(k => String(t[k] || '').trim()), geheim = voll ? await zuCode(o.key, t) : null;
+    if (geheim) klar.set(d, { ct:geheim.ct, t }); const rest = Object.fromEntries(Object.entries(teil).filter(([k]) => !TEXTE.includes(k))), ok = await misch('journal', d, { ...rest, geheim, gut:null, gemacht:null, morgen:null, text:null }); await pause(40); return ok; } catch { toast('Der Eintrag ließ sich nicht verschlüsseln und wurde nicht gespeichert.'); return false; } });
+const nachVerschluesseln = async () => { for (const [d, x] of [...roh]) if (TEXTE.some(k => String(x[k] || '').trim())) await schreibTexte(d, Object.fromEntries(TEXTE.filter(k => x[k]).map(k => [k, x[k]]))); };
+async function entsperren(pw) { const s = S.cfg.schloss; try { const { k } = await ausCode(await ableiten(pw, s.salz, s.runden), s.huelle); offenerSchluessel = await datenSchluessel(s.id, k); } catch { return false; } await journalBauen(); render(); nachVerschluesseln(); return true; }
+function sperren() { offenerSchluessel = null; klar.clear(); journalAnsicht(); render(); }
+async function passwortSetzen(pw) { const o = offenerSchluessel || await datenSchluessel(neueId(), b64(zufall(32))), s = await einpacken(pw, o); if (!await cfgSetze({ schloss:s })) { S.cfg = { ...S.cfg, schloss:null }; return false; } offenerSchluessel = o; await nachVerschluesseln(); await journalBauen(); return true; }
+async function passwortWeg() { const o = offenerSchluessel; if (!o) return false; for (const [d, x] of [...roh]) if (x.geheim) { const t = await ausCode(o.key, x.geheim); if (!await misch('journal', d, { ...t, geheim:null })) return false; } if (!await cfgSetze({ schloss:null })) return false; sperren(); return true; }
+const pwFeld = (id, n, neu) => `<label>${n}<input id="${id}" type="password" autocomplete="${neu ? 'new' : 'current'}-password"></label>`, pwName = '<input type="text" value="Journal" autocomplete="username" hidden>';
+
 // ---------- Tage, Dailys, Punkte ----------
 const START = () => S.cfg.start || '2000-01-01';
 const laeuft = d => d >= START();
 const erster = () => memo('erster', () => { const k = [...S.days.keys(), ...S.journal.keys()].filter(d => istDatum(d) && laeuft(d)).sort()[0]; return S.cfg.start || k || heuteIso(); });
 const normalTyp = d => (S.cfg.ferien || []).some(f => f.von && d >= f.von && d <= (f.bis || f.von)) ? 'frei' : (S.cfg.schultage || [1,2,3,4,5]).includes(wd(d)) ? 'schule' : 'frei';
 const typ = d => { const t = tagDoc(d).typ; return t === 'schule' || t === 'frei' ? t : normalTyp(d); };
-const journalDa = d => { const j = S.journal.get(d); return !!j && ['gut','gemacht','morgen','text'].some(k => String(j[k] || '').trim()); };
+const TEXTE = ['gut','gemacht','morgen','text'];
+const journalDa = d => { const j = S.journal.get(d); return !!j && (!!j.geheim || TEXTE.some(k => String(j[k] || '').trim())); };
 const dailys = d => memo('dl' + d, () => { const x = laeuft(d) ? d : START();
   return [...S.dailys].map(([id, y]) => ({ ...y, id })).filter(y => (!y.seit || x >= y.seit) && (!y.bis || x <= y.bis) && (!y.tage?.length || y.tage.includes(wd(d)))).sort((a, b) => (+a.nr || 99) - (+b.nr || 99)); });
 const taten = d => Object.values(tagDoc(d).taten || {});
@@ -546,10 +575,11 @@ function ich() {
     return seg + `<div class="kopf"><h2>Life Goals</h2><button data-a="form" data-l="goals">${ic('plus')}Neu</button></div>` + (g.length ? `<div class="karten">${g.map(([id, x]) => `<article class="karte farbig" style="--c:${x.erreicht ? '#a9e3b4' : '#f7b8cf'}"><button class="text" data-a="form" data-l="goals" data-id="${esc(id)}"><h3>${esc(x.titel)}</h3></button>${x.warum ? `<p>${esc(x.warum)}</p>` : ''}${x.erreicht ? '<p>Erreicht.</p>' : `<p class="mut">Nächster kleiner Schritt</p><p><b>${esc(x.schritt || 'Noch keiner. Was wäre der kleinste?')}</b></p><div class="akt">${x.schritt ? `<button class="sec" data-a="alsaufgabe" data-id="${esc(id)}">Heute machen</button>` : ''}</div>`}</article>`).join('')}</div>` : leer('Was willst du wirklich? Ein Ziel reicht für den Anfang.', 'Ziel aufschreiben', 'goals')); }
   if (S.ich === 'skills') { const g = [...S.skills];
     return seg + `<div class="kopf"><h2>Skills</h2><button data-a="form" data-l="skills">${ic('plus')}Neu</button></div>` + (g.length ? `<div class="karten">${g.map(([id, x]) => `<article class="karte farbig" style="--c:#ffe27a"><button class="text" data-a="form" data-l="skills" data-id="${esc(id)}"><h3>${esc(x.titel)}</h3></button><p>${dauerText(skillMin(id))} drangewesen</p><p class="mut">Als Nächstes</p><p><b>${esc(x.schritt || 'Noch offen')}</b></p>${/^https:\/\//.test(x.link || '') ? `<p><a href="${esc(x.link)}" target="_blank" rel="noopener" style="color:inherit">Link öffnen</a></p>` : ''}<div class="akt"><button class="sec" data-a="skillstart" data-id="${esc(id)}" data-v="25">25 min starten</button></div></article>`).join('')}</div>` : leer('Welchen Skill willst du lernen?', 'Skill anlegen', 'skills')); }
+  if (gesperrt()) return seg + `<section class="karte farbig" style="--c:#c5b8f5"><h2>Journal gesperrt</h2><p>${wort([...S.journal.keys()].filter(journalDa).length, 'Eintrag ist', 'Einträge sind')} verschlüsselt.</p><div class="akt"><button class="pri" data-a="sheet" data-v="schloss">Entsperren</button></div></section>`;
   const e = S.journal.get(h), alt = [...S.journal].filter(([d]) => d < h && istDatum(d)).sort((a, b) => b[0].localeCompare(a[0])), kurz = x => [x.gut, x.gemacht, x.morgen, x.text].filter(Boolean).join(' · ');
   const vorJahr = [30, 365].map(n => [n, plus(h, -n)]).find(([, d]) => journalDa(d));
   return seg + `<div class="zwei"><div class="spalte"><section class="karte farbig" style="--c:#c5b8f5"><h2>Heute</h2><p>${e ? `${e.stimmung ? `Stimmung: ${MOOD[e.stimmung] || ''}. ` : ''}${esc(kurz(e))}` : 'Noch nichts geschrieben. Ein Satz reicht.'}</p><div class="akt"><button class="sec" data-a="sheet" data-v="abschluss">${ic('stift')}${e ? 'Weiterschreiben' : 'Schreiben'}</button></div></section>
-    ${vorJahr ? `<section class="karte"><p class="mut">${vorJahr[0] === 365 ? 'Heute vor einem Jahr' : 'Vor 30 Tagen'}</p><p>${esc(kurz(S.journal.get(vorJahr[1])))}</p></section>` : ''}</div>
+    ${vorJahr ? `<section class="karte"><p class="mut">${vorJahr[0] === 365 ? 'Heute vor einem Jahr' : 'Vor 30 Tagen'}</p><p>${esc(kurz(S.journal.get(vorJahr[1])))}</p></section>` : ''}<button class="leise" data-a="sheet" data-v="schloss">${S.cfg.schloss ? 'Sperren oder Passwort ändern' : 'Mit Passwort schützen'}</button></div>
     <section><h3>Früher</h3>${alt.length ? `<ul class="liste">${alt.slice(0, 90).map(([d, x]) => `<li><button class="text" data-a="tagoeffnen" data-id="${d}"><b>${lang(d, {weekday:'long', day:'numeric', month:'long'})}</b><span class="mut">${esc((x.stimmung ? (MOOD[x.stimmung] || '') + '. ' : '') + kurz(x).slice(0, 110))}</span></button></li>`).join('')}</ul>` : '<p class="mut">Deine Einträge sammeln sich hier.</p>'}</section></div>`;
 }
 
@@ -604,6 +634,9 @@ function toast(text, knopf, fn) {
   toastZeit = setTimeout(() => { t.hidden = true; }, knopf ? 7000 : 3500);
 }
 
+// Hinweis im offenen Blatt, weil der normale Hinweis dahinter liegt.
+function melde(text) { let m = $('#melde'); if (!m) { m = document.createElement('p'); m.id = 'melde'; m.setAttribute('role', 'alert'); m.className = 'weg'; $('#form')?.append(m); } m.textContent = text; }
+
 // ---------- Formulare ----------
 const artOpt = Object.fromEntries(Object.entries(ART).filter(([k]) => k !== 'events' && k !== 'tasks').map(([k, v]) => [k, v[0]]));
 const FORM = {
@@ -657,7 +690,10 @@ const BLATT = {
       <fieldset><legend>Wie ging's dir?</legend><div class="mood">${[1,2,3,4,5].map(n => `<button data-a="mood" data-v="${n}" aria-pressed="${+v.stimmung === n}" aria-label="${MOOD[n]}">${gesicht(n)}</button>`).join('')}</div></fieldset>
       <fieldset><legend>Wie viel hast du nur geschaut und gescrollt?</legend><div class="chips" id="konsum">${['wenig','mittel','viel'].map((n, i) => `<button data-a="konsum" data-v="${i + 1}" aria-pressed="${+v.konsum === i + 1}">${n}</button>`).join('')}</div></fieldset>
       ${typ(d) === 'schule' ? `<fieldset><legend>Im Unterricht gemeldet?</legend><div class="chips" id="gemeldet">${[['1','ja'],['0','heute nicht']].map(([w, n]) => `<button data-a="gemeldet" data-v="${w}" aria-pressed="${tagDoc(d).gemeldet === (w === '1')}">${n}</button>`).join('')}</div></fieldset>` : ''}
-      <form id="form">${[['gut','Was war schön, wofür bist du dankbar?'],['gemacht','Was hast du gut gemacht?'],['morgen','Was machst du morgen besser?'],['text','Platz für alles andere']].map(([k, n]) => `<label>${n}<textarea id="f-${k}" name="${k}" rows="2">${esc(v[k])}</textarea></label>`).join('')}<p class="mut" id="gesichert" role="status">Speichert automatisch. Ein Satz reicht.</p><button class="pri">Tag abschließen</button></form>`; },
+      ${gesperrt() ? `<section class="karte"><h3>Journal gesperrt</h3><form id="form">${pwName}${pwFeld('f-pw', 'Passwort')}<button class="pri">Entsperren und schreiben</button></form></section>` : `<form id="form">${[['gut','Was war schön, wofür bist du dankbar?'],['gemacht','Was hast du gut gemacht?'],['morgen','Was machst du morgen besser?'],['text','Platz für alles andere']].map(([k, n]) => `<label>${n}<textarea id="f-${k}" name="${k}" rows="2">${esc(v[k])}</textarea></label>`).join('')}<p class="mut" id="gesichert" role="status">Speichert automatisch. Ein Satz reicht.</p><button class="pri">Tag abschließen</button></form>`}`; },
+  schloss() { if (gesperrt()) return kopf('Journal entsperren') + `<form id="form">${pwName}${pwFeld('f-pw', 'Passwort')}<button class="pri">Entsperren</button></form><p class="mut">Sperrt sich von selbst, wenn du 5 Minuten weg bist oder die App schließt.</p>`;
+    const da = !!S.cfg.schloss; return kopf(da ? 'Journal-Passwort' : 'Journal schützen') + (da ? '<button class="pri" data-a="sperren">Jetzt sperren</button><h3>Passwort ändern</h3>' : '<p>Alles, was du im Journal schreibst, wird verschlüsselt, auch beim Abgleich zwischen deinen Geräten. Stimmung und Statistik bleiben ohne Passwort sichtbar.</p>') +
+      `<p class="karte farbig" style="--c:#ffe27a"><b>Vergisst du das Passwort, sind die Einträge weg.</b> Niemand kann es zurücksetzen, auch Claude nicht. Speicher es am besten in der Passwörter-App auf dem iPhone.</p><form id="form">${pwName}${pwFeld('f-pw', 'Neues Passwort, mindestens 8 Zeichen', true)}${pwFeld('f-pw2', 'Nochmal', true)}<button class="pri">${da ? 'Passwort ändern' : 'Passwort setzen'}</button></form>${da ? '<button class="weg" data-a="passwortweg">Passwort entfernen</button>' : ''}`; },
   scroll(s) { const p = vorschlaege(); if (!p.length) return kopf('Was jetzt?') + leer('Noch keine Ideen gesammelt.', 'Idee anlegen', 'ideas');
     s.nr ??= Math.floor(Math.random() * p.length); const x = p[s.nr % p.length];
     return kopf('Was jetzt?') + `<div class="gross"><span>${esc(x.titel)}</span><small>${x.min} Minuten reichen.</small></div><div class="akt"><button class="pri" data-a="machich">Mach ich</button><button class="sec" data-a="anderes">Was anderes</button></div>${dailys(heuteIso()).some(x => x.klein && !fertig(x, heuteIso())) ? '<button class="leise" data-a="fried">Kopf ist fried? Dann heute nur drei kleine Dinge.</button>' : ''}`; },
@@ -668,9 +704,9 @@ const BLATT = {
       teil('s-schule', 'Schule und Ferien', `<label>Fächer zum Lernen, mit Komma getrennt<input id="f-faecher" value="${esc((S.cfg.faecher || []).join(', '))}"></label><fieldset><legend>Schultage</legend><div class="wt">${WT.map((x, i) => `<button data-a="schultag" data-v="${i + 1}" aria-pressed="${(S.cfg.schultage || [1,2,3,4,5]).includes(i + 1)}">${x}</button>`).join('')}</div></fieldset><label>Stundenplan, eine Stunde pro Zeile<textarea id="f-plan" rows="8" placeholder="Mo 07:55-09:30 Mathe">${esc([...(S.cfg.stundenplan || [])].sort((a, b) => a.tag - b.tag || min(a.von) - min(b.von)).map(x => `${WT[x.tag - 1]} ${x.von}-${x.bis} ${x.fach}`).join('\n'))}</textarea></label>
       ${f.length ? `<ul class="liste">${f.map((x, i) => `<li><div class="text">Ferien ${esc(istDatum(x.von) ? lang(x.von, {day:'numeric', month:'short'}) : x.von)} bis ${esc(istDatum(x.bis) ? lang(x.bis, {day:'numeric', month:'short', year:'numeric'}) : x.bis)}</div><button class="rund" data-a="ferienweg" data-v="${i}" aria-label="Ferien löschen">${ic('zu')}</button></li>`).join('')}</ul>` : ''}<form id="form"><div class="paar"><label>Ferien von<input type="date" id="f-von" name="von"></label><label>bis<input type="date" id="f-bis2" name="bis"></label></div><button class="sec">Ferien eintragen</button></form>`) +
       teil('s-extras', 'Noch Energie?', liste('blocks', 'Extra dazu', x => ({ schule:'Schultage', frei:'freie Tage' })[x.typ] || '')) + teil('s-ideen', 'Was jetzt?', liste('ideas', 'Idee dazu', x => `${x.minuten || 10} min`)) + teil('s-saetze', 'Deine Sätze', liste('saetze', 'Satz dazu', () => '')) +
-      teil('s-mehr', 'Start, Töne und Daten', `<label>Los geht's am<input type="date" id="f-start" value="${esc(S.cfg.start)}"></label><button class="sec" data-a="tonum" aria-pressed="${S.cfg.ton !== false}">Töne: ${S.cfg.ton !== false ? 'an' : 'aus'}</button><button class="sec" data-a="sheet" data-v="daten">Daten sichern${lokal ? ' und abgleichen' : ''}</button>`) + '</div>'; },  daten(s) { return kopf('Deine Daten') + (lokal ? `<section class="karte"><h3>Zwischen deinen Geräten abgleichen</h3><p>${lokal.info()}</p><form id="form"><label>GitHub-Name<input id="f-owner" name="owner" autocapitalize="off" value="${esc(lokal.git()?.owner)}"></label><label>Privates Repository<input id="f-repo" name="repo" autocapitalize="off" value="${esc(lokal.git()?.repo || 'im-griff-daten')}"></label><label>Zugriffsschlüssel, nur für dieses Repository<input id="f-token" name="token" type="password" autocomplete="off"></label><button class="pri">Verbinden</button></form>${lokal.git() ? '<div class="akt"><button class="sec" data-a="abgleich">Jetzt abgleichen</button><button class="sec" data-a="gitweg">Trennen</button></div>' : ''}</section>` : '') +
-      `<section class="karte"><h3>Sichern</h3><p>Kopiert alles als Text. Damit ziehst du auch in die Offline-App um.</p><div class="akt"><button class="sec" data-a="sichern">Alles kopieren</button></div></section><section class="karte"><h3>Einspielen</h3><p>Füg hier eine Sicherung ein. Gleiche Einträge werden überschrieben, andere bleiben.</p><textarea id="f-import" rows="3" aria-label="Sicherung einfügen"></textarea><div class="akt"><button class="sec" data-a="einspielen">Einspielen</button></div></section>`; }
-};
+      teil('s-mehr', 'Start, Töne und Daten', `<label>Los geht's am<input type="date" id="f-start" value="${esc(S.cfg.start)}"></label><button class="sec" data-a="tonum" aria-pressed="${S.cfg.ton !== false}">Töne: ${S.cfg.ton !== false ? 'an' : 'aus'}</button><button class="sec" data-a="sheet" data-v="schloss">Journal-Passwort</button><button class="sec" data-a="sheet" data-v="daten">Daten sichern${lokal ? ' und abgleichen' : ''}</button>`) + '</div>'; },  daten(s) { const g = lokal?.git(), ab = lokal ? `<section class="karte"><h3>Zwischen deinen Geräten abgleichen</h3><p>${lokal.info()}</p><form id="form"><label>GitHub-Name<input id="f-owner" name="owner" autocapitalize="off" value="${esc(g?.owner)}"></label><label>Privates Repository<input id="f-repo" name="repo" autocapitalize="off" value="${esc(g?.repo || 'until-i-win-daten')}"></label><label>Zugriffsschlüssel, nur für dieses Repository<input id="f-token" name="token" type="password" autocomplete="off"></label><button class="pri">Verbinden</button></form>${g ? '<div class="akt"><button class="sec" data-a="abgleich">Jetzt abgleichen</button><button class="sec" data-a="gitweg">Trennen</button></div>' : ''}</section>` : '',
+      raus = `<section class="karte"><h3>Sichern</h3><p>Kopiert alles als Text. Damit ziehst du auch auf ein anderes Gerät um.</p><div class="akt"><button class="sec" data-a="sichern">Alles kopieren</button></div></section>`, rein = `<section class="karte"><h3>Einspielen</h3><p>Füg hier eine Sicherung ein. Gleiche Einträge werden überschrieben, andere bleiben.</p><textarea id="f-import" rows="3" aria-label="Sicherung einfügen"></textarea><div class="akt"><button class="sec" data-a="einspielen">Einspielen</button></div></section>`;
+    return kopf('Deine Daten') + (lokal && !S.dailys.size ? rein + ab + raus : ab + raus + rein); }};
 
 let schmutz = false;
 function blatt(s, behalte) { const offen = [...$('#inh').querySelectorAll('details')]; if (offen.length) S.auf = offen.filter(x => x.open).map(x => x.dataset.k); S.sheet = s; schmutz = !!s.werte; const dlg = $('#sheet'), y = dlg.scrollTop; if (behalte && s.art === 'abschluss') s.werte = { ...(s.werte || {}), ...(werte() || {}) }; $('#inh').innerHTML = BLATT[s.art](s); for (const x of $('#inh').querySelectorAll('details')) x.open = (S.auf || []).includes(x.dataset.k); if (!dlg.open) dlg.showModal(); dlg.scrollTop = behalte ? y : 0; formZeigen();
@@ -686,7 +722,7 @@ $('#sheet').addEventListener('click', e => { if (e.target === $('#sheet') && !(s
 let jz, jv = {};
 function journalSichern() { clearTimeout(jz); if (!Object.keys(jv).length) return Promise.resolve(true); const d = S.sheet?.id || heuteIso(), teil = jv; jv = {};
   const neu = d === heuteIso() && !journalDa(d) && ['gut','gemacht','morgen','text'].some(k => String(teil[k] || '').trim());
-  return (neu ? new Promise(r => tat(null, true, () => misch('journal', d, teil).then(ok => (r(ok), ok)), true)) : misch('journal', d, teil)).then(ok => { const g = $('#gesichert'); if (g) g.textContent = ok ? 'Gespeichert.' : 'Nicht gespeichert.'; return ok; }); }
+  return (neu ? new Promise(r => tat(null, true, () => schreibTexte(d, teil).then(ok => (r(ok), ok)), true)) : schreibTexte(d, teil)).then(ok => { const g = $('#gesichert'); if (g) g.textContent = ok ? 'Gespeichert.' : 'Nicht gespeichert.'; return ok; }); }
 const cfgSetze = teil => { S.cfg = { ...S.cfg, ...teil }; return misch('cfg', 'x', teil); };
 $('#sheet').addEventListener('change', e => { if (S.sheet?.art !== 'settings') return;
   if (e.target.id === 'f-start') cfgSetze({ start:e.target.value || null }).then(render);
@@ -697,9 +733,14 @@ $('#sheet').addEventListener('input', e => { if (['settings', 'daten', 'dailyinf
   if (S.sheet?.art === 'abschluss' && e.target.name) { jv[e.target.name] = e.target.value; $('#gesichert').textContent = 'Speichert …'; clearTimeout(jz); jz = setTimeout(journalSichern, 900); } });
 $('#sheet').addEventListener('submit', async e => {
   e.preventDefault(); const s = S.sheet, v = werte(), h = heuteIso(), knopf = e.submitter;
+  if (s.art === 'schloss' || (s.art === 'abschluss' && gesperrt())) { const pw = $('#f-pw').value, neu = $('#f-pw2'); if (!pw) return $('#f-pw').focus();
+    if (neu && pw.length < 8) return melde('Bitte mindestens 8 Zeichen.'); if (neu && pw !== neu.value) return melde('Die beiden Passwörter sind verschieden.');
+    knopf.disabled = true; const war = !!S.cfg.schloss, ok = neu ? await passwortSetzen(pw) : await entsperren(pw); knopf.disabled = false;
+    if (!ok) { $('#f-pw').value = ''; return melde(neu ? 'Hat nicht geklappt. Probier es nochmal.' : 'Das Passwort stimmt nicht.'); }
+    ton(660, 880); if (s.art === 'abschluss') return blatt(s, true); zu(true); return toast(neu ? war ? 'Passwort geändert.' : 'Dein Journal ist jetzt geschützt.' : 'Entsperrt.'); }
   if (s.art === 'abschluss') { konfetti(knopf); ton(660, 880); await pause(350); return zu(true); }
   if (s.art === 'dailyinfo') { const t = v.menge.trim(); if (/^\d+([.,]\d+)?$/.test(t)) { s.werte = null; return A.dazu({ v:+t.replace(',', '.') }, knopf); } if (!t) return $('#f-menge').focus(); return sample ? A.schaetz(t) : toast('Trag hier eine Zahl ein.'); }
-  if (s.art === 'daten') { if (!v.owner.trim() || !v.repo.trim() || !(v.token || lokal.git()?.token)) return toast('Bitte alle drei Felder ausfüllen.'); const ok = await lokal.verbinde({ owner:v.owner.trim(), repo:v.repo.trim(), token:v.token.trim() || lokal.git().token }); toast(ok ? 'Verbunden und abgeglichen.' : 'Verbindung klappt nicht. Prüf Name, Repository und Schlüssel.'); return blatt({ art:'daten' }, true); }
+  if (s.art === 'daten') { if (!v.owner.trim() || !v.repo.trim() || !(v.token || lokal.git()?.token)) return toast('Bitte alle drei Felder ausfüllen.'); const ok = await lokal.verbinde({ owner:v.owner.trim(), repo:v.repo.trim(), token:v.token.trim() || lokal.git().token }); toast(ok ? 'Verbunden und abgeglichen.' : lokal.grund() || 'Verbindung klappt nicht. Prüf Name, Repository und Schlüssel.'); return blatt({ art:'daten' }, true); }
   if (s.art === 'settings') { if (!v.von) return $('#f-von').focus(); cfgSetze({ ferien:[...(S.cfg.ferien || []), { von:v.von, bis:v.bis && v.bis >= v.von ? v.bis : v.von }] }); return blatt({ art:'settings' }, true); }
   if (s.art === 'capture') { if (!v.text.trim()) return $('#f-text').focus(); setze('notes', neueId(), { text:v.text.trim(), am:new Date().toISOString(), sortiert:false }); toast('Notiert. Kopf frei.'); return zu(true); }
   const p = pf(s.l); if (!String(v[p]).trim()) return $('#f-' + p).focus();
@@ -735,6 +776,7 @@ const A = {
   step(x, el) { const h = heuteIso(), y = dailyVon(x.id), da = tagDoc(h).steps?.[x.id] || {}, an = !da[x.v], alle = schritte(y, h).every((_, i) => i === +x.v ? an : da[i]); if (an && !alle) ton(520 + 40 * x.v); el.setAttribute('aria-pressed', an); tat(el, alle, () => { const p = misch('days', h, { steps:{ [x.id]:{ [x.v]:an } }, d:{ [x.id]:alle ? 1 : 0 } }); if (alle) zu(true); return p; }).then(nachher); },
   fach(x) { S.sheet.fach = x.v; blatt(S.sheet, true); }, lmin(x) { S.sheet.min = +x.v; blatt(S.sheet, true); }, lernstart() { const s = S.sheet; timerStart(s.fach || 'Lernen', s.min, { lern:true, fach:s.fach || null }); zu(true); },
   nachtragen() { const s = S.sheet; buche({ titel:s.fach || 'Lernen', min:s.min, lern:true, fach:s.fach || null }, $('#sheet .pri')); zu(true); },
+  sperren() { zu(true); sperren(); toast('Journal gesperrt.'); }, async passwortweg(x, el) { if (el.dataset.sicher !== '1') { el.dataset.sicher = '1'; el.textContent = 'Wirklich entfernen? Einträge sind dann wieder unverschlüsselt.'; return; } el.disabled = true; const ok = await passwortWeg(); zu(true); toast(ok ? 'Passwort entfernt.' : 'Hat nicht geklappt, der Schutz bleibt an.'); },
   stunden(x) { blatt({ art:'stunden', id:x.v }); }, stundenplan() { blatt({ art:'settings' }); const k = $('#inh details[data-k=s-schule]'); k.open = true; $('#f-plan').scrollIntoView({ block:'center' }); },
   extra(x) { blatt({ art:'extra', id:x.id }); }, done(x, el) { const h = heuteIso(), an = !!tagDoc(h).done?.[x.id]; tat(el, !an, () => { const p = misch('days', h, { done:{ [x.id]:!an } }); if (S.sheet && S.sheet.art !== 'extras') zu(true); return p; }).then(nachher); },
   extratimer(x) { const b = S.blocks.get(x.id), s = b.art === 'skill' && [...S.skills][0]; timerStart(s ? s[1].titel : b.titel, +b.dauer, { skill:s ? s[0] : null, block:x.id, art:b.art }); zu(true); },
@@ -778,8 +820,9 @@ Gedanken:\n${JSON.stringify(n.map(([id, x]) => ({ id, text:String(x.text).slice(
     S.denkt = null; render(); },
   nimm(x) { const v = S.vorschlag[+x.v], o = v.liste === 'tasks' ? { titel:v.titel, faellig:v.datum, zeit:v.datum ? v.zeit : null, wdh:'', tage:[], notiz:'', erledigt:false } : v.liste === 'events' ? { titel:v.titel, datum:v.datum, endeDatum:null, start:v.zeit, ende:null, ort:'', wdh:'', bis:null, notiz:'' } : { titel:v.titel, schritt:'' };
     setze(v.liste, neueId(), o); misch('notes', v.id, { sortiert:true }); A.lass(x); }, lass(x) { S.vorschlag = S.vorschlag.filter((_, i) => i !== +x.v); if (!S.vorschlag.length) S.vorschlag = null; render(); },
-  async sichern() { const docs = { settings:S.cfg }; for (const l of LISTEN) for (const [id, x] of S[l]) docs[`${l}/${id}`] = x; try { await navigator.clipboard.writeText(JSON.stringify({ imGriff:1, am:new Date().toISOString(), docs })); toast('Kopiert. Füg es in eine Notiz oder die Offline-App ein.'); } catch { toast('Kopieren geht hier nicht.'); } },
-  async einspielen() { let x; try { x = JSON.parse($('#f-import').value); } catch {} if (!x?.docs || x.imGriff !== 1) return toast('Das ist keine Sicherung aus dieser App.'); let n = 0; for (const [k, v] of Object.entries(x.docs)) { const [l, id] = k.split('/'); if (!v || typeof v !== 'object') continue; if (k === 'settings') await setze('cfg', 'x', v); else if (LISTEN.includes(l) && /^[\w.~:@+-]+$/.test(id || '')) await setze(l, id, v); else continue; n++; } zu(true); toast(`${n} Einträge eingespielt.`); },
+  async sichern() { const docs = { settings:S.cfg }; for (const l of LISTEN) for (const [id, x] of l === 'journal' ? roh : S[l]) docs[`${l}/${id}`] = x; try { await navigator.clipboard.writeText(JSON.stringify({ imGriff:1, am:new Date().toISOString(), docs })); toast('Kopiert. Füg es auf dem anderen Gerät bei „Einspielen“ ein.'); } catch { toast('Kopieren geht hier nicht.'); } },
+  async einspielen() { let x; try { x = JSON.parse($('#f-import').value); } catch {} if (!x?.docs || x.imGriff !== 1) return toast('Das ist keine Sicherung aus dieser App.'); let n = 0;
+    const hier = S.cfg.schloss, dort = x.docs.settings?.schloss; if (hier && dort && hier.id !== dort.id) return toast('Diese Sicherung hat ein anderes Journal-Passwort. Entferne es erst auf einem der Geräte.'); if (hier && x.docs.settings) x.docs.settings.schloss = hier; for (const [k, v] of Object.entries(x.docs)) { const [l, id] = k.split('/'); if (!v || typeof v !== 'object') continue; if (k === 'settings') await setze('cfg', 'x', v); else if (LISTEN.includes(l) && /^[\w.~:@+-]+$/.test(id || '')) await setze(l, id, v); else continue; n++; } zu(true); toast(`${n} Einträge eingespielt.`); },
   async abgleich() { const ok = await lokal.sync(); toast(ok ? 'Alles abgeglichen.' : 'Abgleich klappt gerade nicht.'); blatt({ art:'daten' }, true); }, async gitweg() { await lokal.verbinde(null); blatt({ art:'daten' }, true); toast('Getrennt. Die Daten bleiben auf diesem Gerät.'); }
 };
 const buche = (t, el) => tat(el, t.art !== 'zocken', () => misch('days', heuteIso(), { ...(t.block ? { done:{ [t.block]:true } } : {}), taten:{ [String(Date.now())]:{ titel:t.titel, min:t.min, skill:t.skill || null, lern:!!t.lern, fach:t.fach || null, block:t.block || null, art:t.art || null } } }));
@@ -792,13 +835,13 @@ document.addEventListener('click', e => { if (gehalten) { gehalten = false; retu
 addEventListener('hashchange', () => { const t = location.hash.slice(1); if (TABS[t] && t !== S.tab) { S.tab = t; render(); } });
 const ro = new ResizeObserver(() => status !== 'laden' && malen($('#ort'), level().l)); ro.observe($('#ort'));
 let minute = jetzt(); setInterval(() => { if (jetzt() !== minute) { minute = jetzt(); render(); } }, 5000);
-document.addEventListener('visibilitychange', () => { if (document.hidden) journalSichern(); else render(); });
+document.addEventListener('visibilitychange', () => { if (document.hidden) { sperrZeit = Date.now(); journalSichern(); return; } if (offenerSchluessel && Date.now() - sperrZeit > 3e5) { sperren(); if (S.sheet?.art === 'abschluss') blatt({ art:'abschluss', id:S.sheet.id }); else if (S.sheet?.art === 'schloss') zu(true); } render(); });
 
 // ---------- Offline-Speicher für die installierte App ----------
 // Gleiche Schnittstelle wie die Claude-Datenbank. Änderungen liegen als Liste vor und werden beim Abgleich
 // auf den neuesten Stand aus dem privaten GitHub-Repository angewendet, so überschreiben sich Geräte nicht.
 function lokalerSpeicher() {
-  let z = { basis:{}, offen:[], git:null, zuletzt:null }, laufend = null, warte, sicht = null; const hoer = new Set(), META = { fromCache:false, hasPendingWrites:false };
+  let grund = null, z = { basis:{}, offen:[], git:null, zuletzt:null }, laufend = null, warte, sicht = null; const hoer = new Set(), META = { fromCache:false, hasPendingWrites:false };
   const idb = new Promise((ok, no) => { const r = indexedDB.open('im-griff', 1); r.onupgradeneeded = () => r.result.createObjectStore('kv'); r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error); });
   const merk = async () => { const d = await idb; await new Promise((ok, no) => { const t = d.transaction('kv', 'readwrite'); t.objectStore('kv').put(z, 'zustand'); t.oncomplete = ok; t.onerror = () => no(t.error); }); };
   const mix = (a, b) => { const r = { ...a }; for (const k in b) r[k] = b[k] && typeof b[k] === 'object' && !Array.isArray(b[k]) ? mix(r[k] && typeof r[k] === 'object' && !Array.isArray(r[k]) ? r[k] : {}, b[k]) : b[k]; return r; };
@@ -809,13 +852,14 @@ function lokalerSpeicher() {
   const b64 = s => { const b = new TextEncoder().encode(s); let r = ''; for (let i = 0; i < b.length; i += 8192) r += String.fromCharCode(...b.subarray(i, i + 8192)); return btoa(r); }, text = s => new TextDecoder().decode(Uint8Array.from(atob(s.replace(/\s/g, '')), c => c.charCodeAt(0)));
   async function hole() { const r = await fetch(url() + '/contents/daten.json', { headers:kopfz(), cache:'no-store' }); if (r.status === 404) { const q = await fetch(url(), { headers:kopfz() }); if (!q.ok) throw 0; return { docs:{}, sha:null }; } if (!r.ok) throw 0; const j = await r.json(); let c = j.content; if (!c) { const q = await fetch(url() + '/git/blobs/' + j.sha, { headers:kopfz() }); if (!q.ok) throw 0; c = (await q.json()).content; } return { docs:JSON.parse(text(c)).docs || {}, sha:j.sha }; }
   async function einmal(erst) { for (let i = 0; i < 4; i++) { const fern = await hole(), n = z.offen.length, neu = wende(erst ? { ...alles(), ...fern.docs } : fern.docs, erst ? [] : z.offen.slice(0, n));
+      if (erst) { const c = 'data/users/ich/settings', a = alles()[c]?.schloss, b = fern.docs[c]?.schloss; if (a && b && a.id !== b.id) { grund = 'Auf dem anderen Gerät gilt ein anderes Journal-Passwort. Entferne es hier erst und verbinde dann neu.'; return false; } if (a && !b && neu[c]) neu[c] = { ...neu[c], schloss:a }; }
       if (n || erst) { const r = await fetch(url() + '/contents/daten.json', { method:'PUT', headers:kopfz(), body:JSON.stringify({ message:'Abgleich', content:b64(JSON.stringify({ imGriff:1, docs:neu })), ...(fern.sha ? { sha:fern.sha } : {}) }) }); if (r.status === 409 || r.status === 422) { await pause(400 + Math.random() * 600); continue; } if (!r.ok) throw 0; }
       z.basis = neu; z.offen.splice(0, n); z.zuletzt = Date.now(); await merk(); feuer(); return true; } return false; }
   function sync(erst) { if (!z.git) return Promise.resolve(false); return laufend ||= einmal(erst === true).catch(() => false).finally(() => { laufend = null; }); }
   addEventListener('online', () => sync()); document.addEventListener('visibilitychange', () => sync()); setInterval(() => document.hidden || sync(), 60000);
   const snap = p => ({ id:p.split('/').pop(), exists:p in alles(), data:() => alles()[p], metadata:META });
   const horch = f => { hoer.add(f); setTimeout(f, 0); return () => hoer.delete(f); };
-  return { bereit:idb.then(d => new Promise(ok => { const r = d.transaction('kv').objectStore('kv').get('zustand'); r.onsuccess = () => { if (r.result) z = r.result; sicht = null; ok(); }; r.onerror = () => ok(); })).then(() => { navigator.storage?.persist?.(); sync(); }), git:() => z.git, sync,
+  return { bereit:idb.then(d => new Promise(ok => { const r = d.transaction('kv').objectStore('kv').get('zustand'); r.onsuccess = () => { if (r.result) z = r.result; sicht = null; ok(); }; r.onerror = () => ok(); })).then(() => { navigator.storage?.persist?.(); sync(); }), git:() => z.git, grund:() => { const g = grund; grund = null; return g; }, sync,
     info:() => !z.git ? 'Noch nicht verbunden. Ohne Abgleich bleiben die Daten nur auf diesem Gerät.' : z.zuletzt ? `Zuletzt abgeglichen: ${new Date(z.zuletzt).toLocaleString('de-DE', {day:'numeric', month:'short', hour:'2-digit', minute:'2-digit'})}.${z.offen.length ? ' Neue Änderungen warten noch.' : ''}` : 'Verbunden, aber noch nie abgeglichen.',
     async verbinde(g) { const alt = z.git; if (!g) { z.basis = alles(); z.offen = []; z.git = null; await merk(); return true; } await laufend; z.git = g; if (await sync(true)) return true; z.git = alt; await merk(); return false; },
     db:{ doc:p => ({ get:async () => snap(p), set:d => tu(p, 'set', d), update:d => tu(p, 'up', d), delete:() => tu(p, 'del'), onSnapshot:f => horch(() => f(snap(p))) }), collection:p => ({ onSnapshot:f => horch(() => f({ docs:Object.keys(alles()).filter(k => k.startsWith(p + '/')).sort().map(snap), metadata:META })) }) } };
@@ -830,8 +874,8 @@ async function verbinden() {
     if (!d || !id) { clearTimeout(uhr10); status = 'weg'; return render(); } db = d; uid = id; }
   const da = (k, snap) => { if (!snap.metadata.fromCache) S.da.add(k); if (S.da.size === LISTEN.length + 1) { clearTimeout(uhr10); status = 'da'; } render(); if (S.frisch === k) { S.frisch = null; if (['settings', 'dailys', 'extras'].includes(S.sheet?.art)) blatt(S.sheet, true); } };
   const weg = () => { clearTimeout(uhr10); status = 'warten'; render(); };
-  db.doc(pfad('cfg')).onSnapshot(s => { S.cfg = s.data() || {}; da('cfg', s); }, weg);
-  for (const l of LISTEN) db.collection(`data/users/${uid}/lists/${l}`).onSnapshot(s => { S[l] = new Map(s.docs.map(x => [x.id, x.data()])); da(l, s); }, weg);
+  db.doc(pfad('cfg')).onSnapshot(s => { S.cfg = s.data() || {}; if (offenerSchluessel && S.cfg.schloss?.id !== offenerSchluessel.id) sperren(); da('cfg', s); }, weg);
+  for (const l of LISTEN) db.collection(`data/users/${uid}/lists/${l}`).onSnapshot(s => { const m = new Map(s.docs.map(x => [x.id, x.data()])); if (l === 'journal') { roh = m; journalBauen(); } else S[l] = m; da(l, s); }, weg);
 }
 function start(z) {
   const t = location.hash.slice(1); if (TABS[t]) S.tab = t;

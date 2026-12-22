@@ -1,5 +1,5 @@
 // Offline-Speicher der App. Bei jeder neuen Version die Zahl erhöhen, sonst behalten Geräte die alte.
-const VERSION = 'griff-202612230000';
+const VERSION = 'griff-202612230015';
 const DATEIEN = ['./', 'index.html', 'manifest.webmanifest', 'icon-180.png', 'icon-192.png', 'icon-512.png'];
 self.addEventListener('install', e => e.waitUntil(caches.open(VERSION).then(c => c.addAll(DATEIEN.map(d => new Request(d, { cache:'reload' })))).then(() => self.skipWaiting())));
 self.addEventListener('activate', e => e.waitUntil(caches.keys().then(k => Promise.all(k.filter(n => n.startsWith('griff-') && n !== VERSION && n !== 'griff-schrift').map(n => caches.delete(n)))).then(() => self.clients.claim())));
