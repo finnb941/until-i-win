@@ -8,7 +8,7 @@
 'use strict';
 const E = G.EG = G.EG || {}, KEY = 'endgegner-1';
 const leer = () => ({ einst: { z: 0 }, stand: { wipo: {}, deutsch: {}, mathe: {}, geschichte: {} }, runden: {}, pruef: {}, eigene: {}, themen: {}, weg: {} });
-const S = E.sp = { d: leer(), art: 'laden', versatz: 0, jetzt: () => Date.now() + S.versatz, neu: () => {}, id: () => Date.now().toString(36) + Math.random().toString(36).slice(2, 5) };
+const S = E.sp = { d: leer(), art: 'laden', versatz: 0, jetzt: () => Date.now() + S.versatz, neu: () => {}, id: () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8) };
 let db = null, basis = '', uhr = 0; const da = {}, bereit = {}, warte = {}, laeuft = {}, zeit = {};
 
 /* ---------- Browser ---------- */

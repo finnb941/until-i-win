@@ -12,7 +12,7 @@ const merken = () => { try { localStorage.setItem(KEY, JSON.stringify(m)); } cat
 const lage = l => { if (A.lage === l) return; A.lage = l; A.wenn.forEach(f => f()); };
 const nurCode = A.nurCode = t => String(t || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
 A.schoen = () => (m.code.match(/.{1,4}/g) || []).join('-');
-A.verbunden = () => A.claude ? !!(mcp && S.d.einst.konnektor) : !!m.code;
+A.verbunden = () => A.claude ? !!(mcp && S.d.einst.konnektor) : !!m.code && A.lage !== 'code'; // ein abgelehnter Code zählt nicht, dann erscheint das Eingabefeld wieder
 A.zuletzt = () => m.zuletzt;
 /* Was weiß der Dienst noch nicht? */
 const offen = () => { const l = []; for (const [k, [ver, v]] of S.eintraege()) if (ver > (m.bekannt[k] || 0) && k !== 'einst/konnektor') l.push([k, Math.floor(ver), v]); return l; };
@@ -48,7 +48,7 @@ async function einmal() {
     m.zuletzt = Date.now(); merken(); fehler = 0; gut = true; lage('ok');
   } catch (e) {
     const c = e?.code; fehler++;
-    if (c === 'code') lage('code'); else if (['server_not_connected', 'server_not_found', 'needs_reauth', 'selection_required', 'not_in_manifest', 'blocked_by_policy', 'approval_required', 'consent_required', 'not_granted', 'user_changed', 'capability_disabled', 'capability_removed'].includes(c)) lage('konnektor'); else lage(!A.claude && (navigator.onLine === false || e?.name === 'TypeError' || e?.name === 'AbortError') ? 'offline' : 'fehler');
+    if (c === 'code') { lage('code'); E.zeig?.(true); } else if (['server_not_connected', 'server_not_found', 'needs_reauth', 'selection_required', 'not_in_manifest', 'blocked_by_policy', 'approval_required', 'consent_required', 'not_granted', 'user_changed', 'capability_disabled', 'capability_removed'].includes(c)) lage('konnektor'); else lage(!A.claude && (navigator.onLine === false || e?.name === 'TypeError' || e?.name === 'AbortError') ? 'offline' : 'fehler');
     if (!A.claude && c !== 'code') { clearTimeout(uhr); uhr = setTimeout(A.jetzt, Math.min(6e5, 8000 * 2 ** Math.min(fehler, 6))); }
   }
   return gut;
@@ -60,7 +60,8 @@ const letzter = () => { if (A.claude || !m.code || navigator.onLine === false) r
 /* Code eingeben, Gerät verbinden oder trennen */
 A.verbinde = async code => {
   if (A.claude) { if (!mcp) return false; S.d.einst.konnektor || S.setze({ konnektor: true }); A.lage = 'aus'; m.ep = ''; m.rev = 0; m.bekannt = {}; const g = await A.jetzt(); if (!g) S.setze({ konnektor: false }); return g; }
-  const c = nurCode(code); if (c.length < 12) return false; if (c !== m.code) m = { code: c, ep: '', rev: 0, bekannt: {}, zuletzt: 0, versatz: 0 }; merken(); A.lage = 'aus'; return A.jetzt();
+  const c = nurCode(code); if (c.length < 12) return false; const alt = m; if (c !== m.code) m = { code: c, ep: '', rev: 0, bekannt: {}, zuletzt: 0, versatz: 0 }; merken(); A.lage = 'aus'; const g = await A.jetzt();
+  if (!g && A.lage === 'code' && alt !== m) { m = alt; merken(); } return g; // vertippt: nicht merken
 };
 A.trenne = () => { m = { code: '', ep: '', rev: 0, bekannt: {}, zuletzt: 0, versatz: 0, weg: m.code }; merken(); clearTimeout(uhr); lage('aus'); };
 A.link = () => location.origin.startsWith('http') && !A.claude ? location.origin + location.pathname + '#k=' + m.code : 'https://finnb941.github.io/until-i-win/endgegner/#k=' + m.code;
