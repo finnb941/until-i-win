@@ -11,6 +11,7 @@ const laden = () => { try { const x = JSON.parse(localStorage.getItem(KEY)); if 
 const merken = () => { try { localStorage.setItem(KEY, JSON.stringify(m)); } catch (e) { /* nur diese Sitzung */ } };
 const lage = l => { if (A.lage === l) return; A.lage = l; A.wenn.forEach(f => f()); };
 const nurCode = A.nurCode = t => String(t || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+A.hash = () => m.code ? '#k=' + A.schoen() : '';
 A.schoen = () => (m.code.match(/.{1,4}/g) || []).join('-');
 A.verbunden = () => A.claude ? !!(mcp && S.d.einst.konnektor) : !!m.code && A.lage !== 'code'; // ein abgelehnter Code zählt nicht, dann erscheint das Eingabefeld wieder
 A.zuletzt = () => m.zuletzt;
@@ -69,7 +70,7 @@ A.text = () => {
   const z = m.zuletzt ? (Date.now() - m.zuletzt) / 6e4 : -1, vor = z < 0 ? '' : z < 2 ? 'gerade eben' : z < 90 ? `vor ${Math.round(z)} Minuten` : z < 36 * 60 ? `vor ${Math.round(z / 60)} Stunden` : `vor ${Math.round(z / 1440)} Tagen`, n = A.offen();
   return { ok: `Auf dem gleichen Stand wie deine anderen Geräte, abgeglichen ${vor}.`, laeuft: 'Gleicht gerade ab …', offline: `Kein Netz. ${n ? 'Dein Fortschritt ist hier gespeichert und wandert weiter, sobald du online bist.' : 'Es fehlt nichts.'}${vor ? ` Zuletzt abgeglichen ${vor}.` : ''}`, code: 'Der Code stimmt nicht. Gib ihn noch einmal ein.', konnektor: 'Der Konnektor „Endgegner“ antwortet nicht. Schau in Claude unter Konnektoren nach.', fehler: `Der Abgleich klappt gerade nicht. Es wird von selbst weiter versucht.${vor ? ` Zuletzt ${vor}.` : ''}` }[A.lage] || '';
 };
-/* Der Code steckt im Link. In Safari bleibt er in der Adresse, damit das Symbol auf dem Home-Bildschirm ihn mitnimmt (dort hat die App einen eigenen Speicher). */
+/* Der Code steckt im Link. Wie lange er in der Adresse stehen bleibt, regelt adresse() in app.js. */
 const lies = () => {
   const k = /^#k=([A-Za-z0-9-]{12,60})$/.exec(location.hash), c = k && nurCode(k[1]); if (!c) return false;
   if (navigator.standalone || G.matchMedia?.('(display-mode: standalone)').matches) history.replaceState(null, '', location.pathname);
